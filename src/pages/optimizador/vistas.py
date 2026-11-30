@@ -88,19 +88,21 @@ def kpis(analisis):
     e_act = recortado / valor if valor else None
     e_opt = recortado_opt / valor if valor else None
     con_mejora = sum(1 for a in validas if a["metricas"]["n_sustituciones"])
-    sustituciones = [s for a in validas for s in a["sustituciones"]]
-    sim = sum(s["destino"]["similitud"] for s in sustituciones) / len(sustituciones) if sustituciones else None
+    # Solo métricas: con Colaterales llegan resúmenes (sin el detalle de las sustituciones)
+    n_sus = sum(a["metricas"]["n_sustituciones"] for a in validas)
+    sim = (sum(a["metricas"]["similitud_media"] * a["metricas"]["n_sustituciones"] for a in validas
+               if a["metricas"]["n_sustituciones"]) / n_sus) if n_sus else None
     n = len(analisis)
     return html.Div([
-        _stat("Carteras analizadas", str(n), f"{con_mejora} con margen de mejora"),
+        _stat("Carteras analizadas", num(n), f"{num(con_mejora)} con margen de mejora"),
         _stat("Valor en garantía", eur_compacto(valor),
-              f"{sum(a['metricas']['n_posiciones'] for a in analisis)} posiciones"),
-        _stat("Elegibilidad recortada media", pct(e_opt) if sustituciones else pct(e_act),
-              f"Actual {pct(e_act)} · {pp((e_opt or 0) - (e_act or 0))} tras optimizar" if sustituciones
+              f"{num(sum(a['metricas']['n_posiciones'] for a in analisis))} posiciones"),
+        _stat("Elegibilidad recortada media", pct(e_opt) if n_sus else pct(e_act),
+              f"Actual {pct(e_act)} · {pp((e_opt or 0) - (e_act or 0))} tras optimizar" if n_sus
               else "Ponderada por el valor de la garantía",
               html.Span(barra_mejora(e_act, e_opt), className="opt-stat__bar")),
         _stat("Valor recortado adicional", f"+{eur_compacto(recortado_opt - recortado)}",
-              f"{len(sustituciones)} sustituciones · similitud media {num(sim, 0)} %" if sustituciones
+              f"{num(n_sus)} sustituciones · similitud media {num(sim, 0)} %" if n_sus
               else "Sin sustituciones propuestas"),
     ], className="grid grid--stats opt-kpis")
 

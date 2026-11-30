@@ -7,13 +7,15 @@ Formato (cabeceras flexibles, sin importar mayúsculas ni tildes; separador ; , 
 - La columna opcional «Cartera» permite subir varias carteras en un mismo fichero.
 
 Las carteras se guardan en data/optimizador/carteras_csv.json (escritura atómica y con cerrojo),
-para poder consultarlas después y llevarlas con el resto de datos.
+para poder consultarlas después y llevarlas con el resto de datos. Solo se escribe al subir o eliminar
+una cartera: si la carpeta no admite escritura, el resto del módulo funciona igual.
 """
 from __future__ import annotations
 
 import base64
 import csv
 import datetime as dt
+import functools
 import io
 import json
 import os
@@ -196,50 +198,85 @@ def leer_csv(contents: str, nombre_fichero: str) -> dict:
 # Persistencia
 # --------------------------------------------------------------------------
 
+class SinPermisoEscritura(Exception):
+    """La carpeta de datos no admite escritura para el usuario de la aplicación."""
+
+
 def _ruta() -> Path:
     return datos.directorio_datos() / FICHERO
 
 
+def _sin_permiso(exc: OSError) -> SinPermisoEscritura:
+    carpeta = _ruta().parent
+    datos.log.error("Optimizador: no se puede escribir en %s (%s)", carpeta, exc)
+    return SinPermisoEscritura(
+        f"No se puede guardar en {carpeta}: el usuario de la aplicación no tiene permiso de escritura en esa "
+        "carpeta. Si en Docker montas un volumen en /app/data, debe pertenecer al usuario del contenedor.")
+
+
 @contextmanager
 def _bloqueado():
+    """Cerrojo para escribir (entre hilos y, en Linux, entre procesos)."""
     ruta = _ruta()
-    ruta.parent.mkdir(parents=True, exist_ok=True)
     with _lock:
-        if fcntl is None:
+        try:
+            ruta.parent.mkdir(parents=True, exist_ok=True)
+            cerrojo = open(str(ruta) + ".lock", "w") if fcntl is not None else None
+        except OSError as exc:
+            raise _sin_permiso(exc) from exc
+        if cerrojo is None:
             yield
             return
-        with open(str(ruta) + ".lock", "w") as fh:
-            fcntl.flock(fh, fcntl.LOCK_EX)
+        with cerrojo:
+            fcntl.flock(cerrojo, fcntl.LOCK_EX)
             try:
                 yield
             finally:
-                fcntl.flock(fh, fcntl.LOCK_UN)
+                fcntl.flock(cerrojo, fcntl.LOCK_UN)
+
+
+def _inicial() -> dict:
+    """Contenido mientras no se ha guardado nada. Con datos locales incluye una cartera de ejemplo;
+    con la base de datos empieza vacío."""
+    if datos.fuente()["tipo"] == "bbdd":
+        return {"seq": 0, "carteras": []}
+    return {"seq": 1, "carteras": [{
+        "id": "CSV-0001", "nombre": "Prospecto cliente Lombard", "fichero": "prospecto_cliente_lombard.csv",
+        "subida": dt.datetime(2026, 11, 27, 9, 30).isoformat(), "usuario": "Ejemplo", "posiciones": _ejemplo(),
+    }]}
+
+
+@functools.lru_cache(maxsize=1)
+def _ejemplo() -> list:
+    return semilla.construir()[1]
 
 
 def _leer() -> dict:
+    """Lee sin escribir nada: si el fichero no existe todavía, devuelve el contenido inicial."""
     ruta = _ruta()
-    if not ruta.exists():
-        _, ejemplo = semilla.construir()
-        data = {"seq": 1, "carteras": [{
-            "id": "CSV-0001", "nombre": "Prospecto cliente Lombard", "fichero": "prospecto_cliente_lombard.csv",
-            "subida": dt.datetime(2026, 11, 27, 9, 30).isoformat(), "usuario": "Ejemplo", "posiciones": ejemplo,
-        }]}
-        _escribir(data)
-        return data
-    with open(ruta, encoding="utf-8") as fh:
-        return json.load(fh)
+    try:
+        with open(ruta, encoding="utf-8") as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        return _inicial()
+    except OSError as exc:   # sin permiso de lectura, ruta inválida...
+        datos.log.error("Optimizador: no se puede leer %s (%s)", ruta, exc)
+        return _inicial()
 
 
 def _escribir(data: dict) -> None:
     ruta = _ruta()
     tmp = ruta.with_suffix(".tmp")
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, ensure_ascii=False, indent=1)
-    os.replace(tmp, ruta)
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=1)
+        os.replace(tmp, ruta)
+    except OSError as exc:
+        raise _sin_permiso(exc) from exc
 
 
 def listar() -> list:
-    with _bloqueado():
+    with _lock:   # la escritura es atómica (os.replace): leer no necesita el cerrojo de fichero
         return _leer()["carteras"]
 
 
@@ -248,7 +285,8 @@ def obtener(cartera_id: str):
 
 
 def guardar(carteras: list, fichero: str, usuario: str) -> list:
-    """Guarda las carteras leídas de un CSV y devuelve sus identificadores."""
+    """Guarda las carteras leídas de un CSV y devuelve sus identificadores.
+    Lanza SinPermisoEscritura si la carpeta de datos no admite escritura."""
     ahora = dt.datetime.now().replace(microsecond=0).isoformat()
     ids = []
     with _bloqueado():
@@ -264,6 +302,7 @@ def guardar(carteras: list, fichero: str, usuario: str) -> list:
 
 
 def eliminar(cartera_id: str) -> bool:
+    """Lanza SinPermisoEscritura si la carpeta de datos no admite escritura."""
     with _bloqueado():
         data = _leer()
         antes = len(data["carteras"])

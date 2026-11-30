@@ -14,12 +14,14 @@ Los títulos pignorados siguen la regla de InvarianteRepository.get_elegibles: p
 """
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
 import socket
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 
 import pandas as pd
@@ -114,15 +116,28 @@ def asegurar_datos() -> None:
     if all((directorio / f"{t}.json").exists() for t in semilla.TABLAS):
         return
     with _lock:
-        escritos = semilla.escribir(directorio)
+        try:
+            escritos = semilla.escribir(directorio)
+        except OSError as exc:  # carpeta sin permiso de escritura: se usan en memoria (leer_tabla)
+            log.warning("Optimizador: no se pueden escribir los datos de demostración en %s (%s); se usan en "
+                        "memoria", directorio, exc)
+            return
         if escritos:
             log.info("Optimizador: generados datos de demostración %s", escritos)
 
 
+@functools.lru_cache(maxsize=1)
+def _semilla_en_memoria() -> dict:
+    return semilla.construir()[0]
+
+
 def leer_tabla(tabla: str) -> list:
     asegurar_datos()
-    with open(directorio_datos() / f"{tabla}.json", encoding="utf-8") as fh:
-        return json.load(fh)
+    try:
+        with open(directorio_datos() / f"{tabla}.json", encoding="utf-8") as fh:
+            return json.load(fh)
+    except OSError:   # no existe o no se puede leer: datos de demostración en memoria
+        return _semilla_en_memoria()[tabla]
 
 
 def _firma_json():
@@ -297,7 +312,47 @@ def construir_carteras(tablas: dict, universo: pd.DataFrame) -> list:
 # - la primera vez la página muestra el progreso mientras se calcula;
 # - cuando la caché caduca se sigue sirviendo la anterior y se recalcula en segundo plano.
 
-_calculo = {"hilo": None, "error": None, "t_error": 0.0, "hechas": 0, "total": 0, "fase": ""}
+_calculo = {"hilo": None, "error": None, "t_error": 0.0, "hechas": 0, "total": 0, "fase": "", "version": 0}
+_detalles: "OrderedDict" = OrderedDict()   # últimos análisis completos abiertos (LRU)
+_MAX_DETALLES = 64
+_CAMPOS_RESUMEN = ("origen", "id", "codigo", "titular", "tipo", "descripcion", "pignoracion", "metricas")
+_CAMPOS_POSICION = ("isin", "nombre", "titulos", "titulos_pignorados", "precio", "valor_garantia")
+
+
+def _resumen(analisis: dict) -> dict:
+    """Lo que necesitan el resumen, los KPI, la búsqueda y la ordenación."""
+    return {k: analisis.get(k) for k in _CAMPOS_RESUMEN}
+
+
+def _compactar(cartera: dict) -> dict:
+    compacta = {k: v for k, v in cartera.items() if k != "posiciones"}
+    compacta["posiciones"] = [tuple(p.get(k) for k in _CAMPOS_POSICION) for p in cartera["posiciones"]]
+    return compacta
+
+
+def _expandir(compacta: dict) -> dict:
+    cartera = {k: v for k, v in compacta.items() if k != "posiciones"}
+    cartera["posiciones"] = [dict(zip(_CAMPOS_POSICION, p), elegibilidad_hc=None) for p in compacta["posiciones"]]
+    return cartera
+
+
+def analisis_colateral(cartera_id: str):
+    """Análisis completo (sustituciones, alternativas, criterios) de una cartera de Colaterales."""
+    ctx = contexto()
+    compacta = ctx["carteras"].get(cartera_id)
+    if compacta is None:
+        return None
+    clave = (ctx["version"], cartera_id)
+    with _lock:
+        if clave in _detalles:
+            _detalles.move_to_end(clave)
+            return _detalles[clave]
+    analisis = motor.analizar_cartera(_expandir(compacta), ctx["universo"])
+    with _lock:
+        _detalles[clave] = analisis
+        while len(_detalles) > _MAX_DETALLES:
+            _detalles.popitem(last=False)
+    return analisis
 _REINTENTO_TRAS_ERROR = 15   # segundos durante los que se muestra el último error sin recalcular
 
 
@@ -320,16 +375,20 @@ def _calcular(f: dict, clave) -> dict:
     universo = motor.Universo(df)
     carteras = construir_carteras(tablas, df)
     _calculo.update(total=len(carteras), fase="Buscando activos similares con más elegibilidad para cada posición")
-    analisis = []
+    # En memoria solo queda el resumen de cada cartera y sus posiciones compactas: con decenas de miles
+    # de colaterales el análisis completo ocuparía gigas. El detalle se recalcula al abrir una cartera.
+    resumenes, por_id = [], {}
     for c in carteras:
-        analisis.append(motor.analizar_cartera(c, universo))
+        resumenes.append(_resumen(motor.analizar_cartera(c, universo)))
+        por_id.setdefault(c["id"], _compactar(c))
         _calculo["hechas"] += 1
     universo.compactar()
-    valor = {"fuente": f, "universo": universo, "colaterales": analisis,
-             "generado": time.strftime("%d/%m/%Y %H:%M")}
+    _calculo["version"] += 1
+    valor = {"fuente": f, "universo": universo, "colaterales": resumenes, "carteras": por_id,
+             "version": _calculo["version"], "generado": time.strftime("%d/%m/%Y %H:%M")}
     _cache["contexto"] = {"clave": clave, "t": time.monotonic(), "valor": valor}
     log.info("Optimizador: %d carteras analizadas con un universo de %d activos (%s) en %.1f s "
-             "(lectura %.1f s)", len(analisis), len(universo), f["tipo"], time.perf_counter() - t0, t_lectura)
+             "(lectura %.1f s)", len(resumenes), len(universo), f["tipo"], time.perf_counter() - t0, t_lectura)
     return valor
 
 
@@ -366,7 +425,8 @@ def _lanzar(f: dict, clave):
 
 
 def contexto(refrescar: bool = False, espera: float | None = None) -> dict | None:
-    """{"fuente", "universo" (motor.Universo), "colaterales" [análisis], "generado"}.
+    """{"fuente", "universo" (motor.Universo), "colaterales" [resúmenes], "carteras" {id: cartera},
+    "version", "generado"}. El análisis completo de una cartera se obtiene con analisis_colateral(id).
 
     - Caché vigente: se devuelve.
     - Caché caducada: se devuelve y se recalcula en segundo plano.

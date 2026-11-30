@@ -44,7 +44,7 @@ def _analisis(sel):
     if sel.get("origen") == "csv":
         registro = cargas.obtener(sel.get("id"))
         return cargas.analizar(registro, datos.contexto()["universo"]) if registro else None
-    return next((a for a in datos.contexto()["colaterales"] if a["id"] == sel.get("id")), None)
+    return datos.analisis_colateral(sel.get("id"))
 
 
 def _filtrar(analisis, texto, orden):
@@ -264,6 +264,10 @@ def esperar_calculo(_n):
     return v.progreso(estado), no_update, False
 
 
+def _alerta_permiso(titulo, exc):
+    return dbc.Alert([html.Strong(titulo), str(exc)], color="danger", dismissable=True, className="opt-msg")
+
+
 def _mensaje_carga(fichero, ids, resultado):
     universo = datos.contexto()["universo"]
     posiciones = [p for c in resultado["carteras"] for p in c["posiciones"]]
@@ -309,7 +313,10 @@ def subir_csv(contenido_1, contenido_2, fichero_1, fichero_2):
                             html.Ul([html.Li(e) for e in resultado["errores"][1:10]]) if len(resultado["errores"]) > 1 else None],
                            color="danger", dismissable=True, className="opt-msg")
         return no_update, alerta, no_update, no_update, None, None
-    ids = cargas.guardar(resultado["carteras"], fichero, get_user_display()[0])
+    try:
+        ids = cargas.guardar(resultado["carteras"], fichero, get_user_display()[0])
+    except cargas.SinPermisoEscritura as exc:
+        return no_update, _alerta_permiso(f"No se ha guardado «{fichero}». ", exc), no_update, no_update, None, None
     seleccion = {"origen": "csv", "id": ids[0], "scroll": True}
     panel = v.panel_csv(_analisis_csv(), seleccion)
     return panel, _mensaje_carga(fichero, ids, resultado), seleccion, "csv", None, None
@@ -344,7 +351,10 @@ def modal_borrar(_abrir, _cancelar, _confirmar, sel):
 def borrar_csv(n_clicks, sel):
     if not n_clicks or not sel or sel.get("origen") != "csv":
         raise PreventUpdate
-    cargas.eliminar(sel["id"])
+    try:
+        cargas.eliminar(sel["id"])
+    except cargas.SinPermisoEscritura as exc:
+        return no_update, no_update, _alerta_permiso("No se ha eliminado la cartera. ", exc)
     restantes = _analisis_csv()
     seleccion = {"origen": "csv", "id": restantes[0]["id"]} if restantes else None
     alerta = dbc.Alert("Cartera eliminada.", color="secondary", dismissable=True, duration=4000, className="opt-msg")
